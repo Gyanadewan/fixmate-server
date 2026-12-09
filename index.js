@@ -119,10 +119,20 @@ function idVariants(value) {
 function serialize(document) {
   if (!document) return null;
 
+  const id =
+    document._id?.toString() ||
+    document.id?.toString() ||
+    "";
+
   return {
     ...document,
-    _id: document._id?.toString(),
+    _id: id,
+    id,
   };
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function normalizeStatus(status) {
@@ -306,6 +316,47 @@ const verifyToken = asyncHandler(async (req, res, next) => {
   const authorization = req.headers.authorization;
 
   if (!authorization || !authorization.startsWith("Bearer ")) {
+    // Same-origin dashboard requests (admin/technician providers) are proxied
+    // through Next.js together with the Better Auth cookie. Reuse that session
+    // instead of requiring a JWT for every dashboard call.
+    let session = null;
+
+    try {
+      session = await readSession(req);
+    } catch (error) {
+      console.error("Session lookup failed:", error.message);
+    }
+
+    if (session?.user?.id) {
+      const sessionUser = await findUserById(session.user.id);
+
+      if (sessionUser) {
+        req.user = getPublicUser(sessionUser);
+        return next();
+      }
+
+      const role = getUserRole(session.user);
+
+      if (ROLES.includes(role)) {
+        req.user = {
+          id: getUserId(session.user),
+          name: session.user.name || "",
+          email: session.user.email || "",
+          role,
+          image: session.user.image || "",
+          phone:
+            session.user.phone ||
+            session.user.phoneNumber ||
+            "",
+          address: session.user.address || "",
+          area: session.user.area || "",
+          bio: session.user.bio || "",
+        };
+
+        return next();
+      }
+    }
+
     return res.status(401).json({
       success: false,
       message: "Authorization token is required",
@@ -393,12 +444,21 @@ const requireAdmin = requireRole("admin");
 function normalizeService(service) {
   if (!service) return null;
 
+  const title = service.title || service.name || "Service";
+
   return {
     ...serialize(service),
+    title,
+    name: service.name || title,
     technicianId: String(service.technicianId || ""),
-    technicianName: service.technicianName || "",
+    technicianName:
+      service.technicianName ||
+      "FixMate technician",
     status: normalizeStatus(service.status),
     price: Number(service.price || 0),
+    submittedAt: service.submittedAt || service.createdAt || null,
+    views: Number(service.views || 0),
+    bookingCount: Number(service.bookingCount || 0),
   };
 }
 
@@ -429,14 +489,45 @@ function validateService(body) {
 function normalizeBooking(booking) {
   if (!booking) return null;
 
+  const customer = isPlainObject(booking.customer)
+    ? booking.customer
+    : {};
+  const customerId = String(
+    customer.id ||
+    booking.customerId ||
+    ""
+  );
+
   return {
     ...serialize(booking),
+    serviceTitle:
+      booking.serviceTitle ||
+      booking.serviceName ||
+      "Service",
+    technicianName:
+      booking.technicianName ||
+      booking.technician?.name ||
+      "Unassigned technician",
     status: normalizeStatus(booking.status),
-    amount: Number(booking.amount || 0),
+    amount: Number(booking.amount ?? booking.servicePrice ?? 0),
     finalAmount:
       booking.finalAmount != null
         ? Number(booking.finalAmount)
         : null,
+    customer: {
+      id: customerId,
+      name: customer.name || booking.customerName || "Customer",
+      email: customer.email || booking.customerEmail || "",
+      image: customer.image || "",
+      phone:
+        customer.phone ||
+        booking.customerPhone ||
+        "Not provided",
+      address:
+        customer.address ||
+        booking.address ||
+        "",
+    },
   };
 }
 
@@ -454,6 +545,150 @@ function getTechnicianId(booking) {
     booking.technician?.id ||
     ""
   );
+}
+
+function buildTechnicianProfile(document, user) {
+  return {
+    name: document?.name || user.name || "",
+    email: user.email || "",
+    image: document?.image || user.image || "",
+    phone: document?.phone || "",
+    location: document?.location || document?.area || "",
+    bio: document?.bio || "",
+    specialties: document?.specialties || "",
+    experience: document?.experience || "",
+    availability: document?.availability || "Available",
+    website: document?.website || "",
+  };
+}
+
+function getTechnicianProfileQuery(userId) {
+  const stringId = String(userId);
+  const objectId = toId(stringId);
+
+  const conditions = [
+    { technicianId: stringId },
+    { userId: stringId },
+  ];
+
+  if (objectId) {
+    conditions.push({ technicianId: objectId }, { userId: objectId });
+  }
+
+  return { $or: conditions };
+}
+
+function findTechnicianProfile(userId) {
+  return technicianProfiles.findOne(getTechnicianProfileQuery(userId));
+}
+
+function toIso(value) {
+  if (!value) return "";
+
+  const date = new Date(value);
+
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+}
+
+function deriveActivities(normalizedServices, normalizedBookings) {
+  const activities = [];
+
+  normalizedServices.forEach((service) => {
+    activities.push({
+      id: `service-submitted:${service.id}`,
+      kind: "service_submitted",
+      title: `${service.title} submitted for review`,
+      description: "Your service is waiting for admin approval.",
+      at: toIso(service.submittedAt || service.createdAt),
+    });
+
+    if (service.status === "approved" && service.reviewedAt) {
+      activities.push({
+        id: `service-approved:${service.id}`,
+        kind: "service_approved",
+        title: `${service.title} was approved`,
+        description: "The service is now visible to customers.",
+        at: toIso(service.reviewedAt),
+      });
+    }
+
+    if (service.status === "rejected" && service.reviewedAt) {
+      activities.push({
+        id: `service-rejected:${service.id}`,
+        kind: "service_rejected",
+        title: `${service.title} needs changes`,
+        description:
+          service.rejectionReason ||
+          service.adminNote ||
+          "An admin requested changes.",
+        at: toIso(service.reviewedAt),
+      });
+    }
+  });
+
+  normalizedBookings.forEach((booking) => {
+    const customerName = booking.customer?.name || "a customer";
+    const serviceTitle = booking.serviceTitle || "your service";
+
+    activities.push({
+      id: `booking-request:${booking.id}`,
+      kind: "booking_request",
+      title: `New booking request from ${customerName}`,
+      description: serviceTitle,
+      at: toIso(booking.createdAt),
+    });
+
+    if (booking.acceptedAt) {
+      activities.push({
+        id: `booking-accepted:${booking.id}`,
+        kind: "booking_accepted",
+        title: `Booking accepted for ${customerName}`,
+        description: serviceTitle,
+        at: toIso(booking.acceptedAt),
+      });
+    }
+
+    if (booking.startedAt) {
+      activities.push({
+        id: `booking-started:${booking.id}`,
+        kind: "booking_started",
+        title: `Job started for ${customerName}`,
+        description: serviceTitle,
+        at: toIso(booking.startedAt),
+      });
+    }
+
+    if (booking.rejectedAt) {
+      activities.push({
+        id: `booking-rejected:${booking.id}`,
+        kind: "booking_rejected",
+        title: `Booking declined for ${customerName}`,
+        description: serviceTitle,
+        at: toIso(booking.rejectedAt),
+      });
+    }
+
+    if (booking.completedAt) {
+      activities.push({
+        id: `booking-completed:${booking.id}`,
+        kind: "booking_completed",
+        title: `Booking completed for ${customerName}`,
+        description: `${serviceTitle}${
+          booking.amount
+            ? ` · $${Number(booking.amount)} earned`
+            : ""
+        }`,
+        at: toIso(booking.completedAt),
+      });
+    }
+  });
+
+  return activities
+    .filter((activity) => activity.at)
+    .sort((first, second) =>
+      second.at.localeCompare(first.at)
+    )
+    .slice(0, 20);
 }
 
 // -------------------- HEALTH --------------------
@@ -737,43 +972,50 @@ app.get(
   verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
-    const [myServices, myBookings, profile] = await Promise.all([
+    const technicianIds = idVariants(req.user.id);
+
+    const [myServices, myBookings, profileDocument] = await Promise.all([
       services
-        .find({ technicianId: req.user.id })
+        .find({ technicianId: { $in: technicianIds } })
         .sort({ createdAt: -1 })
         .toArray(),
 
       bookings
-        .find({ technicianId: req.user.id })
+        .find({ technicianId: { $in: technicianIds } })
         .sort({ createdAt: -1 })
         .toArray(),
 
-      technicianProfiles.findOne({
-        technicianId: req.user.id,
-      }),
+      findTechnicianProfile(req.user.id),
     ]);
+
+    const normalizedServices = myServices.map(normalizeService);
+    const normalizedBookings = myBookings.map(normalizeBooking);
 
     res.json({
       success: true,
       stats: {
-        totalServices: myServices.length,
-        approvedServices: myServices.filter(
+        totalServices: normalizedServices.length,
+        approvedServices: normalizedServices.filter(
           (item) => item.status === "approved"
         ).length,
-        pendingServices: myServices.filter(
+        pendingServices: normalizedServices.filter(
           (item) => item.status === "pending"
         ).length,
-        totalBookings: myBookings.length,
-        pendingRequests: myBookings.filter(
+        totalBookings: normalizedBookings.length,
+        pendingRequests: normalizedBookings.filter(
           (item) => item.status === "pending"
         ).length,
-        completedJobs: myBookings.filter(
+        completedJobs: normalizedBookings.filter(
           (item) => item.status === "completed"
         ).length,
       },
-      services: myServices.map(normalizeService),
-      bookings: myBookings.map(normalizeBooking),
-      profile: serialize(profile),
+      services: normalizedServices,
+      bookings: normalizedBookings,
+      activities: deriveActivities(
+        normalizedServices,
+        normalizedBookings
+      ),
+      profile: buildTechnicianProfile(profileDocument, req.user),
     });
   })
 );
@@ -786,10 +1028,14 @@ app.patch(
     const allowedFields = [
       "name",
       "phone",
+      "location",
       "area",
       "address",
       "bio",
+      "specialties",
       "experience",
+      "availability",
+      "website",
       "image",
     ];
 
@@ -801,10 +1047,15 @@ app.patch(
       }
     }
 
+    // Keep the legacy `area` field in sync when the UI sends `location`.
+    if (updateData.location !== undefined && updateData.area === undefined) {
+      updateData.area = updateData.location;
+    }
+
     updateData.updatedAt = new Date();
 
     await technicianProfiles.updateOne(
-      { technicianId: req.user.id },
+      getTechnicianProfileQuery(req.user.id),
       {
         $set: {
           technicianId: req.user.id,
@@ -814,9 +1065,12 @@ app.patch(
       { upsert: true }
     );
 
+    const profileDocument = await findTechnicianProfile(req.user.id);
+
     res.json({
       success: true,
       message: "Profile updated successfully",
+      profile: buildTechnicianProfile(profileDocument, req.user),
     });
   })
 );
@@ -848,6 +1102,10 @@ app.post(
       technicianId: req.user.id,
       technicianName: req.user.name,
       status: "pending",
+      rejectionReason: "",
+      views: 0,
+      bookingCount: 0,
+      submittedAt: new Date(),
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -881,20 +1139,13 @@ app.patch(
 
     const service = await services.findOne({
       ...query,
-      technicianId: req.user.id,
+      technicianId: { $in: idVariants(req.user.id) },
     });
 
     if (!service) {
       return res.status(404).json({
         success: false,
         message: "Service not found",
-      });
-    }
-
-    if (service.status === "approved") {
-      return res.status(400).json({
-        success: false,
-        message: "Approved services cannot be edited here",
       });
     }
 
@@ -916,6 +1167,10 @@ app.patch(
       location: req.body.location || "",
       experience: req.body.experience || "",
       status: "pending",
+      rejectionReason: "",
+      reviewedAt: null,
+      reviewedBy: null,
+      submittedAt: new Date(),
       updatedAt: new Date(),
     };
 
@@ -923,9 +1178,12 @@ app.patch(
       $set: updateData,
     });
 
+    const updatedService = await services.findOne(query);
+
     res.json({
       success: true,
       message: "Service updated and submitted for approval",
+      service: normalizeService(updatedService),
     });
   })
 );
@@ -946,7 +1204,7 @@ app.delete(
 
     const result = await services.deleteOne({
       ...query,
-      technicianId: req.user.id,
+      technicianId: { $in: idVariants(req.user.id) },
     });
 
     if (!result.deletedCount) {
@@ -981,7 +1239,7 @@ app.patch(
 
     const booking = await bookings.findOne({
       ...query,
-      technicianId: req.user.id,
+      technicianId: { $in: idVariants(req.user.id) },
     });
 
     if (!booking) {
@@ -1030,23 +1288,27 @@ app.patch(
     if (nextStatus === "completed") {
       const finalAmount = Number(req.body.finalAmount);
 
-      if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "A valid finalAmount is required",
-        });
+      // The dashboard completes jobs without entering an amount, so fall back
+      // to the booking's agreed amount when one is not supplied.
+      if (Number.isFinite(finalAmount) && finalAmount > 0) {
+        updateData.finalAmount = finalAmount;
+      } else if (booking.finalAmount != null) {
+        updateData.finalAmount = Number(booking.finalAmount);
+      } else if (booking.amount != null) {
+        updateData.finalAmount = Number(booking.amount);
       }
-
-      updateData.finalAmount = finalAmount;
     }
 
     await bookings.updateOne(query, {
       $set: updateData,
     });
 
+    const updatedBooking = await bookings.findOne(query);
+
     res.json({
       success: true,
       message: "Booking status updated",
+      booking: normalizeBooking(updatedBooking),
     });
   })
 );
@@ -1126,7 +1388,14 @@ app.patch(
       });
     }
 
-    const status = normalizeStatus(req.body.status);
+    const action = String(req.body.action || "").toLowerCase();
+
+    const status =
+      action === "approve"
+        ? "approved"
+        : action === "reject"
+          ? "rejected"
+          : normalizeStatus(req.body.status);
 
     if (!["approved", "rejected"].includes(status)) {
       return res.status(400).json({
@@ -1138,7 +1407,9 @@ app.patch(
     const result = await services.updateOne(query, {
       $set: {
         status,
-        adminNote: req.body.adminNote || "",
+        rejectionReason: req.body.rejectionReason || "",
+        adminNote:
+          req.body.adminNote || req.body.rejectionReason || "",
         reviewedBy: req.user.id,
         reviewedAt: new Date(),
         updatedAt: new Date(),
@@ -1152,9 +1423,12 @@ app.patch(
       });
     }
 
+    const updatedService = await services.findOne(query);
+
     res.json({
       success: true,
       message: `Service ${status} successfully`,
+      service: normalizeService(updatedService),
     });
   })
 );
@@ -1197,9 +1471,16 @@ app.patch(
       },
     });
 
+    const updatedUser = await findUserById(userId);
+
     res.json({
       success: true,
       message: "User role updated successfully",
+      user: {
+        ...getPublicUser(updatedUser || user),
+        _id: (updatedUser || user)._id?.toString(),
+        createdAt: (updatedUser || user).createdAt,
+      },
     });
   })
 );
@@ -1265,24 +1546,62 @@ app.patch(
       });
     }
 
-    const result = await bookings.updateOne(query, {
-      $set: {
-        status,
-        adminNote: req.body.adminNote || "",
-        updatedAt: new Date(),
-      },
-    });
+    const booking = await bookings.findOne(query);
 
-    if (!result.matchedCount) {
+    if (!booking) {
       return res.status(404).json({
         success: false,
         message: "Booking not found",
       });
     }
 
+    const currentStatus = normalizeStatus(booking.status);
+    const allowed = BOOKING_TRANSITIONS[currentStatus] || [];
+
+    if (status !== currentStatus && !allowed.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot change ${currentStatus} to ${status}`,
+      });
+    }
+
+    const updateData = {
+      status,
+      adminNote: req.body.adminNote || booking.adminNote || "",
+      updatedAt: new Date(),
+    };
+
+    const timestampFields = {
+      accepted: "acceptedAt",
+      rejected: "rejectedAt",
+      in_progress: "startedAt",
+      completed: "completedAt",
+      cancelled: "cancelledAt",
+    };
+
+    if (timestampFields[status]) {
+      updateData[timestampFields[status]] = new Date();
+    }
+
+    if (status === "completed" && booking.finalAmount == null) {
+      const finalAmount = Number(req.body.finalAmount);
+
+      updateData.finalAmount =
+        Number.isFinite(finalAmount) && finalAmount > 0
+          ? finalAmount
+          : Number(booking.amount || 0);
+    }
+
+    await bookings.updateOne(query, {
+      $set: updateData,
+    });
+
+    const updatedBooking = await bookings.findOne(query);
+
     res.json({
       success: true,
       message: "Booking updated successfully",
+      booking: normalizeBooking(updatedBooking),
     });
   })
 );
