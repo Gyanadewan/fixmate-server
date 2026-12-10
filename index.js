@@ -80,6 +80,7 @@ let services;
 let bookings;
 let payments;
 let technicianProfiles;
+let reviews;
 
 // -------------------- HELPERS --------------------
 
@@ -216,26 +217,83 @@ function getServiceQuery(id) {
 
 // -------------------- DATABASE --------------------
 
+let dbConnectionPromise = null;
+
 async function connectDatabase() {
-  await client.connect();
+  // Reuse the same connection promise across serverless invocations.
+  // This also prevents multiple requests from initializing collections
+  // before the first MongoDB connection has completed.
+  if (
+    db &&
+    users &&
+    sessions &&
+    services &&
+    bookings &&
+    payments &&
+    technicianProfiles &&
+    reviews
+  ) {
+    return db;
+  }
 
-  db = client.db(DB_NAME);
+  if (dbConnectionPromise) {
+    return dbConnectionPromise;
+  }
 
-  users = db.collection(USERS_COLLECTION);
-  sessions = db.collection(SESSIONS_COLLECTION);
-  services = db.collection("services");
-  bookings = db.collection("bookings");
-  payments = db.collection("payments");
-  technicianProfiles = db.collection("technicianProfiles");
+  dbConnectionPromise = (async () => {
+    await client.connect();
 
-  console.log("MongoDB connected:", DB_NAME);
+    db = client.db(DB_NAME);
+
+    users = db.collection(USERS_COLLECTION);
+    sessions = db.collection(SESSIONS_COLLECTION);
+    services = db.collection("services");
+    bookings = db.collection("bookings");
+    payments = db.collection("payments");
+    technicianProfiles = db.collection("technicianProfiles");
+    reviews = db.collection("reviews");
+
+    console.log("MongoDB connected:", DB_NAME);
+    return db;
+  })();
+
+  try {
+    return await dbConnectionPromise;
+  } catch (error) {
+    // Allow a later request to retry if the initial connection failed.
+    dbConnectionPromise = null;
+    db = undefined;
+    users = undefined;
+    sessions = undefined;
+    services = undefined;
+    bookings = undefined;
+    payments = undefined;
+    technicianProfiles = undefined;
+    reviews = undefined;
+    throw error;
+  }
 }
+
+// -------------------- DATABASE INITIALIZATION MIDDLEWARE --------------------
+// Vercel runs this Express app as a serverless function. There is no reliable
+// startup phase for app.listen(), so initialize MongoDB before every route
+// that needs collections. The connection itself is cached and reused.
+app.use(
+  asyncHandler(async (req, res, next) => {
+    if (req.path === "/" || req.path === "/api/health") {
+      return next();
+    }
+
+    await connectDatabase();
+    next();
+  })
+);
 
 // -------------------- BETTER AUTH SESSION --------------------
 
 async function readSession(req) {
   const cookie = req.headers.cookie;
-
+  console.log({cookie})
   if (!cookie) return null;
 
   const response = await fetch(
@@ -314,8 +372,8 @@ app.post(
 
 const verifyToken = asyncHandler(async (req, res, next) => {
   const authorization = req.headers.authorization;
-
-  if (!authorization || !authorization.startsWith("Bearer ")) {
+   console.log({authorization})
+  if (!authorization || !authorization.startsWith("Bearer")) {
     // Same-origin dashboard requests (admin/technician providers) are proxied
     // through Next.js together with the Better Auth cookie. Reuse that session
     // instead of requiring a JWT for every dashboard call.
@@ -545,6 +603,20 @@ function getTechnicianId(booking) {
     booking.technician?.id ||
     ""
   );
+}
+
+function normalizeReview(review) {
+  if (!review) return null;
+
+  return {
+    ...serialize(review),
+    rating: Number(review.rating || 0),
+    comment: review.comment || "",
+    serviceTitle: review.serviceTitle || "Service",
+    technicianName: review.technicianName || "Technician",
+    customerName: review.customerName || "Customer",
+    createdAt: review.createdAt || null,
+  };
 }
 
 function buildTechnicianProfile(document, user) {
@@ -961,6 +1033,116 @@ app.patch(
     res.json({
       success: true,
       message: "Booking cancelled successfully",
+    });
+  })
+);
+
+// -------------------- CUSTOMER REVIEWS --------------------
+
+app.get(
+  "/api/reviews/my-reviews",
+  verifyToken,
+  requireCustomer,
+  asyncHandler(async (req, res) => {
+    const result = await reviews
+      .find({ customerId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({
+      success: true,
+      reviews: result.map(normalizeReview),
+    });
+  })
+);
+
+app.post(
+  "/api/reviews",
+  verifyToken,
+  requireCustomer,
+  asyncHandler(async (req, res) => {
+    const { bookingId, rating, comment } = req.body;
+
+    const query = getBookingQuery(bookingId);
+
+    if (!query) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const numericRating = Number(rating);
+
+    if (
+      !Number.isInteger(numericRating) ||
+      numericRating < 1 ||
+      numericRating > 5
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Rating must be a whole number between 1 and 5",
+      });
+    }
+
+    const booking = await bookings.findOne({
+      ...query,
+      "customer.id": req.user.id,
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (normalizeStatus(booking.status) !== "completed") {
+      return res.status(400).json({
+        success: false,
+        message: "You can review a booking after it is completed",
+      });
+    }
+
+    const existingReview = await reviews.findOne({
+      bookingId: { $in: idVariants(booking._id.toString()) },
+    });
+
+    if (existingReview) {
+      return res.status(409).json({
+        success: false,
+        message: "You have already reviewed this booking",
+      });
+    }
+
+    const review = {
+      bookingId: booking._id,
+      serviceId: booking.serviceId || null,
+      serviceTitle: booking.serviceTitle || "Service",
+      technicianId: String(
+        booking.technicianId || booking.technician?.id || ""
+      ),
+      technicianName:
+        booking.technicianName ||
+        booking.technician?.name ||
+        "Technician",
+      customerId: req.user.id,
+      customerName: req.user.name || "Customer",
+      rating: numericRating,
+      comment: String(comment || "").trim(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await reviews.insertOne(review);
+
+    res.status(201).json({
+      success: true,
+      message: "Review submitted successfully",
+      review: normalizeReview({
+        ...review,
+        _id: result.insertedId,
+      }),
     });
   })
 );
@@ -1884,34 +2066,20 @@ app.use((error, req, res, next) => {
   });
 });
 
-// -------------------- SERVER START --------------------
-
-async function startServer() {
-  try {
-    await connectDatabase();
-
-    app.listen(PORT, () => {
-      console.log(`FixMate server running on port ${PORT}`);
+// -------------------- SERVER START / VERCEL EXPORT --------------------
+// Vercel imports this Express app as a serverless function.
+// For local development, run the same file directly and listen on PORT.
+if (!process.env.VERCEL) {
+  connectDatabase()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`FixMate server running on port ${PORT}`);
+      });
+    })
+    .catch((error) => {
+      console.error("Server startup failed:", error);
+      process.exitCode = 1;
     });
-  } catch (error) {
-    console.error("Server startup failed:", error);
-    process.exit(1);
-  }
 }
 
-async function shutdown() {
-  console.log("Shutting down FixMate server...");
-
-  try {
-    await client.close();
-  } catch (error) {
-    console.error("MongoDB shutdown error:", error);
-  }
-
-  process.exit(0);
-}
-
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
-
-startServer();
+export default app;
