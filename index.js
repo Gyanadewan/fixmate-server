@@ -2,7 +2,6 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import jwt from "jsonwebtoken";
 import { MongoClient, ObjectId } from "mongodb";
 
 dotenv.config();
@@ -18,16 +17,11 @@ const DB_NAME = process.env.DB_NAME || "fixmate";
 const USERS_COLLECTION = process.env.USERS_COLLECTION || "user";
 const SESSIONS_COLLECTION = process.env.SESSIONS_COLLECTION || "session";
 
-const JWT_SECRET = process.env.JWT_SECRET;
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 const STRIPE_CURRENCY = process.env.STRIPE_CURRENCY || "usd";
 
 if (!process.env.MONGODB_URI) {
   throw new Error("MONGODB_URI is missing in .env");
-}
-
-if (!JWT_SECRET || JWT_SECRET.length < 32) {
-  throw new Error("JWT_SECRET must be at least 32 characters");
 }
 
 const ROLES = ["customer", "technician", "admin"];
@@ -313,169 +307,20 @@ async function readSession(req) {
   return data?.user ? data : null;
 }
 
-// -------------------- ISSUE JWT --------------------
-
-app.post(
-  "/api/auth/token",
-  asyncHandler(async (req, res) => {
-    const session = await readSession(req);
-
-    if (!session?.user?.id) {
-      return res.status(401).json({
-        success: false,
-        message: "Please login first",
-      });
-    }
-
-    // Your MongoDB document stores the user ID in _id.
-    const user = await findUserById(session.user.id);
-
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    const role = getUserRole(user);
-
-    if (!ROLES.includes(role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Invalid user role",
-      });
-    }
-
-    const token = jwt.sign(
-      {
-        sub: getUserId(user),
-      },
-      JWT_SECRET,
-      {
-        expiresIn: "1h",
-        issuer: "fixmate-api",
-        audience: "fixmate-client",
-      }
-    );
-
-    res.json({
-      success: true,
-      token,
-      tokenType: "Bearer",
-      expiresIn: 3600,
-      user: getPublicUser(user),
-    });
-  })
-);
-
-// -------------------- JWT VERIFY MIDDLEWARE --------------------
-
-const verifyToken = asyncHandler(async (req, res, next) => {
-  const authorization = req.headers.authorization;
-   console.log("atuh",{authorization})
-  if (!authorization || !authorization.startsWith("Bearer")) {
-    // Same-origin dashboard requests (admin/technician providers) are proxied
-    // through Next.js together with the Better Auth cookie. Reuse that session
-    // instead of requiring a JWT for every dashboard call.
-    let session = null;
-
-    try {
-      session = await readSession(req);
-    } catch (error) {
-      console.error("Session lookup failed:", error.message);
-    }
-    
-      console.log(session)
-    if (session?.user?.id) {
-      const sessionUser = await findUserById(session.user.id);
-
-      if (sessionUser) {
-        req.user = getPublicUser(sessionUser);
-        return next();
-      }
-
-      const role = getUserRole(session.user);
-
-      if (ROLES.includes(role)) {
-        req.user = {
-          id: getUserId(session.user),
-          name: session.user.name || "",
-          email: session.user.email || "",
-          role,
-          image: session.user.image || "",
-          phone:
-            session.user.phone ||
-            session.user.phoneNumber ||
-            "",
-          address: session.user.address || "",
-          area: session.user.area || "",
-          bio: session.user.bio || "",
-        };
-
-        return next();
-      }
-    }
-
-    return res.status(401).json({
-      success: false,
-      message: "Authorization token is required",
-    });
-  }
-  console.log(`token`,authorization)
-  const token = authorization.split(" ")[1];
-
-  if (!token) {
-    return res.status(401).json({
-      success: false,
-      message: "Invalid token",
-    });
-  }
-
-  let decoded;
-
-  try {
-    decoded = jwt.verify(token, JWT_SECRET, {
-      issuer: "fixmate-api",
-      audience: "fixmate-client",
-    });
-  } catch (error) {
-    return res.status(401).json({
-      success: false,
-      message:
-        error.name === "TokenExpiredError"
-          ? "Token expired. Please login again."
-          : "Invalid token",
-    });
-  }
-
-  const user = await findUserById(decoded.sub);
-
-  if (!user) {
-    return res.status(401).json({
-      success: false,
-      message: "User account not found",
-    });
-  }
-
-  const role = getUserRole(user);
-
-  if (!ROLES.includes(role)) {
-    return res.status(403).json({
-      success: false,
-      message: "Invalid user role",
-    });
-  }
-
-  // Always read the current role from MongoDB.
-  req.user = getPublicUser(user);
-
-  next();
-});
-
 // -------------------- ROLE MIDDLEWARE --------------------
 
 function requireRole(...allowedRoles) {
-  return (req, res, next) => {
+  return asyncHandler(async (req, res, next) => {
+    if (!req.user) {
+      const session = await readSession(req);
+
+      if (session?.user) {
+        req.user = getPublicUser(
+          (await findUserById(session.user.id)) || session.user
+        );
+      }
+    }
+
     if (!req.user) {
       return res.status(401).json({
         success: false,
@@ -491,7 +336,7 @@ function requireRole(...allowedRoles) {
     }
 
     next();
-  };
+  });
 }
 
 const requireCustomer = requireRole("customer");
@@ -833,7 +678,6 @@ app.get(
 
 app.post(
   "/api/bookings",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const {
@@ -936,7 +780,6 @@ app.post(
 
 app.get(
   "/api/bookings/me",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const result = await bookings
@@ -955,7 +798,6 @@ app.get(
 
 app.get(
   "/api/bookings/me/:id",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const query = getBookingQuery(req.params.id);
@@ -988,7 +830,6 @@ app.get(
 
 app.patch(
   "/api/bookings/:id/cancel",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const query = getBookingQuery(req.params.id);
@@ -1042,7 +883,6 @@ app.patch(
 
 app.get(
   "/api/reviews/my-reviews",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const result = await reviews
@@ -1059,7 +899,6 @@ app.get(
 
 app.post(
   "/api/reviews",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     const { bookingId, rating, comment } = req.body;
@@ -1152,7 +991,6 @@ app.post(
 
 app.get(
   "/api/technician",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const technicianIds = idVariants(req.user.id);
@@ -1205,7 +1043,6 @@ app.get(
 
 app.patch(
   "/api/technician/profile",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const allowedFields = [
@@ -1262,7 +1099,6 @@ app.patch(
 
 app.post(
   "/api/technician/services",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const validationError = validateService(req.body);
@@ -1308,7 +1144,6 @@ app.post(
 
 app.patch(
   "/api/technician/services/:id",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const query = getServiceQuery(req.params.id);
@@ -1373,7 +1208,6 @@ app.patch(
 
 app.delete(
   "/api/technician/services/:id",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const query = getServiceQuery(req.params.id);
@@ -1408,7 +1242,6 @@ app.delete(
 
 app.patch(
   "/api/technician/bookings/:id",
-  verifyToken,
   requireTechnician,
   asyncHandler(async (req, res) => {
     const query = getBookingQuery(req.params.id);
@@ -1500,7 +1333,6 @@ app.patch(
 
 app.get(
   "/api/admin",
-  verifyToken,
   requireAdmin,
   asyncHandler(async (req, res) => {
     const [
@@ -1559,7 +1391,6 @@ app.get(
 
 app.patch(
   "/api/admin/services/:id",
-  verifyToken,
   requireAdmin,
   asyncHandler(async (req, res) => {
     const query = getServiceQuery(req.params.id);
@@ -1620,7 +1451,6 @@ app.patch(
 
 app.patch(
   "/api/admin/users/:id",
-  verifyToken,
   requireAdmin,
   asyncHandler(async (req, res) => {
     const userId = req.params.id;
@@ -1672,7 +1502,6 @@ app.patch(
 
 app.delete(
   "/api/admin/users/:id",
-  verifyToken,
   requireAdmin,
   asyncHandler(async (req, res) => {
     const user = await findUserById(req.params.id);
@@ -1708,7 +1537,6 @@ app.delete(
 
 app.patch(
   "/api/admin/bookings/:id",
-  verifyToken,
   requireAdmin,
   asyncHandler(async (req, res) => {
     const query = getBookingQuery(req.params.id);
@@ -1793,7 +1621,6 @@ app.patch(
 
 app.post(
   "/api/payments/create-checkout",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     if (!STRIPE_SECRET_KEY) {
@@ -1952,7 +1779,6 @@ app.post(
 
 app.get(
   "/api/payments/session/:sessionId",
-  verifyToken,
   requireCustomer,
   asyncHandler(async (req, res) => {
     if (!STRIPE_SECRET_KEY) {
