@@ -10,7 +10,7 @@ dotenv.config();
 const app = express();
 
 const PORT = process.env.PORT || 5000;
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
+const FRONTEND_URL = process.env.FRONTEND_URL;
 const BETTER_AUTH_URL =
   process.env.BETTER_AUTH_URL || FRONTEND_URL;
 
@@ -66,7 +66,7 @@ app.use(express.json({ limit: "8mb" }));
 
 app.use(
   cors({
-    origin: FRONTEND_URL,
+    origin:process.env.FRONTEND_URL,
     credentials: true,
   })
 );
@@ -372,7 +372,7 @@ app.post(
 
 const verifyToken = asyncHandler(async (req, res, next) => {
   const authorization = req.headers.authorization;
-   console.log({authorization})
+   console.log("atuh",{authorization})
   if (!authorization || !authorization.startsWith("Bearer")) {
     // Same-origin dashboard requests (admin/technician providers) are proxied
     // through Next.js together with the Better Auth cookie. Reuse that session
@@ -384,7 +384,8 @@ const verifyToken = asyncHandler(async (req, res, next) => {
     } catch (error) {
       console.error("Session lookup failed:", error.message);
     }
-
+    
+      console.log(session)
     if (session?.user?.id) {
       const sessionUser = await findUserById(session.user.id);
 
@@ -420,7 +421,7 @@ const verifyToken = asyncHandler(async (req, res, next) => {
       message: "Authorization token is required",
     });
   }
-
+  console.log(`token`,authorization)
   const token = authorization.split(" ")[1];
 
   if (!token) {
