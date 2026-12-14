@@ -36,6 +36,11 @@
 - Payments
 - Community Posts
 
+## Backend Setup
+- Node.js and npm required.
+- Install dependencies using `npm install`.
+- Start server using `npm run dev`.
+
 ### Installation
 ```bash
 git clone (https://github.com/Gyanadewan/fixmate-server)
