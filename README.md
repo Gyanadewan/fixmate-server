@@ -52,6 +52,10 @@
 - Handles cross-origin requests.
 - Enables frontend-backend communication.
 
+## Error Handling
+- Handles invalid requests.
+- Manages database errors.
+- Returns appropriate HTTP status codes.
 
 ### Installation
 ```bash
