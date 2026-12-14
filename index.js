@@ -60,8 +60,10 @@ app.use(express.json({ limit: "8mb" }));
 
 app.use(
   cors({
-    origin:process.env.FRONTEND_URL,
+    origin: FRONTEND_URL,
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
@@ -285,50 +287,84 @@ app.use(
 
 // -------------------- BETTER AUTH SESSION --------------------
 
+// Better Auth is hosted by the Next.js frontend. The frontend must forward
+// the browser's Cookie header to this Express API (credentials: "include"
+// on the client and credentialed CORS on this server).
 async function readSession(req) {
   const cookie = req.headers.cookie;
-  console.log({cookie})
-  if (!cookie) return null;
 
-  const response = await fetch(
-    `${BETTER_AUTH_URL}/api/auth/get-session`,
-    {
+  if (!cookie) {
+    return null;
+  }
+
+  if (!BETTER_AUTH_URL) {
+    console.error("BETTER_AUTH_URL (or FRONTEND_URL) is not configured.");
+    return null;
+  }
+
+  try {
+   const authBaseUrl = BETTER_AUTH_URL.replace(/\/+$/, "");
+
+    const response = await fetch(`${authBaseUrl}/api/auth/get-session`, {
       method: "GET",
       headers: {
         cookie,
+        accept: "application/json",
       },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      console.warn("Better Auth session validation failed:", response.status);
+      return null;
     }
-  );
 
-  if (!response.ok) return null;
+    const data = await response.json();
+    return data?.user?.id ? data : null;
+  } catch (error) {
+    console.error("Unable to validate Better Auth session:", error.message);
+    return null;
+  }
+}
 
-  const data = await response.json();
+// Verify the Better Auth session and attach the application user to req.user.
+// All protected routes use this through requireRole().
+async function verifyToken(req) {
+  if (req.user) {
+    return req.user;
+  }
 
-  return data?.user ? data : null;
+  const sessionData = await readSession(req);
+  if (!sessionData?.user?.id) {
+    return null;
+  }
+
+  const databaseUser = await findUserById(sessionData.user.id);
+
+  // Use the application user record for role/permissions. Better Auth user
+  // data is only a fallback for projects where both records are the same.
+  const authenticatedUser = databaseUser || sessionData.user;
+
+  req.user = getPublicUser(authenticatedUser);
+  req.authSession = sessionData.session || null;
+
+  return req.user;
 }
 
 // -------------------- ROLE MIDDLEWARE --------------------
 
 function requireRole(...allowedRoles) {
   return asyncHandler(async (req, res, next) => {
-    if (!req.user) {
-      const session = await readSession(req);
+    const user = await verifyToken(req);
 
-      if (session?.user) {
-        req.user = getPublicUser(
-          (await findUserById(session.user.id)) || session.user
-        );
-      }
-    }
-
-    if (!req.user) {
+    if (!user) {
       return res.status(401).json({
         success: false,
-        message: "Unauthorized",
+        message: "Unauthorized. Please sign in again.",
       });
     }
 
-    if (!allowedRoles.includes(req.user.role)) {
+    if (!allowedRoles.includes(user.role)) {
       return res.status(403).json({
         success: false,
         message: "You do not have permission",
@@ -1869,6 +1905,80 @@ app.get("/", (req, res) => {
     message: "Welcome to FixMate API",
   });
 });
+
+
+// -------------------- COMMUNITY POSTS --------------------
+
+// Create Post
+app.post(
+  "/api/community/posts",
+  requireRole("customer", "technician"),
+  asyncHandler(async (req, res) => {
+    const { title, description, category, tags = [] } = req.body;
+
+    if (
+      !title?.trim() ||
+      !description?.trim() ||
+      !category?.trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Title, description and category are required",
+      });
+    }
+
+    if (!Array.isArray(tags)) {
+      return res.status(400).json({
+        success: false,
+        message: "Tags must be an array",
+      });
+    }
+
+    const post = {
+      userId: req.user.id,
+      name: req.user.name,
+      role: req.user.role,
+      image: req.user.image || "",
+      title: title.trim(),
+      description: description.trim(),
+      category: category.trim(),
+      tags: tags.map((tag) => String(tag).trim()).filter(Boolean),
+      likes: [],
+      comments: [],
+      createdAt: new Date(),
+    };
+
+    const result = await db
+      .collection("communityPosts")
+      .insertOne(post);
+
+    res.status(201).json({
+      success: true,
+      message: "Post created successfully",
+      post: serialize({
+        ...post,
+        _id: result.insertedId,
+      }),
+    });
+  })
+);
+
+// Get All Posts
+app.get(
+  "/api/community/posts",
+  asyncHandler(async (req, res) => {
+    const posts = await db
+      .collection("communityPosts")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({
+      success: true,
+      posts: posts.map(serialize),
+    });
+  })
+);
 
 // -------------------- 404 --------------------
 
