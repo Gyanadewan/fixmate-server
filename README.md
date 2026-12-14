@@ -41,6 +41,12 @@
 - Install dependencies using `npm install`.
 - Start server using `npm run dev`.
 
+## Environment Configuration
+- Configure MongoDB connection.
+- Set frontend and authentication URLs.
+- Configure Stripe secret key.
+- Keep `.env` private.
+
 ### Installation
 ```bash
 git clone (https://github.com/Gyanadewan/fixmate-server)
