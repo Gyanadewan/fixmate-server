@@ -47,6 +47,12 @@
 - Configure Stripe secret key.
 - Keep `.env` private.
 
+## CORS Configuration
+- Express CORS middleware.
+- Handles cross-origin requests.
+- Enables frontend-backend communication.
+
+
 ### Installation
 ```bash
 git clone (https://github.com/Gyanadewan/fixmate-server)
