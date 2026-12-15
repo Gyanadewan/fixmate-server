@@ -1912,7 +1912,7 @@ app.get("/", (req, res) => {
 // Create Post
 app.post(
   "/api/community/posts",
-  requireRole("customer", "technician"),
+  requireRole("customer", "technician", "admin"),
   asyncHandler(async (req, res) => {
     const { title, description, category, tags = [] } = req.body;
 
