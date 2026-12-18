@@ -77,6 +77,7 @@ let bookings;
 let payments;
 let technicianProfiles;
 let reviews;
+let contactMessages;
 
 // -------------------- HELPERS --------------------
 
@@ -227,7 +228,8 @@ async function connectDatabase() {
     bookings &&
     payments &&
     technicianProfiles &&
-    reviews
+    reviews &&
+    contactMessages
   ) {
     return db;
   }
@@ -248,6 +250,7 @@ async function connectDatabase() {
     payments = db.collection("payments");
     technicianProfiles = db.collection("technicianProfiles");
     reviews = db.collection("reviews");
+    contactMessages = db.collection("contactMessages");
 
     console.log("MongoDB connected:", DB_NAME);
     return db;
@@ -266,6 +269,7 @@ async function connectDatabase() {
     payments = undefined;
     technicianProfiles = undefined;
     reviews = undefined;
+    contactMessages = undefined;
     throw error;
   }
 }
@@ -498,6 +502,20 @@ function normalizeReview(review) {
     technicianName: review.technicianName || "Technician",
     customerName: review.customerName || "Customer",
     createdAt: review.createdAt || null,
+  };
+}
+
+function normalizeContactMessage(message) {
+  if (!message) return null;
+
+  return {
+    ...serialize(message),
+    name: message.name || "Unknown sender",
+    email: message.email || "",
+    subject: message.subject || "No subject",
+    message: message.message || "",
+    status: normalizeStatus(message.status) || "new",
+    createdAt: message.createdAt || null,
   };
 }
 
@@ -1976,6 +1994,295 @@ app.get(
     res.json({
       success: true,
       posts: posts.map(serialize),
+    });
+  })
+);
+
+
+// React to Post (Like / Unlike)
+app.post(
+  "/api/community/posts/:id/react",
+  requireRole("customer", "technician", "admin"),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid post ID",
+      });
+    }
+
+    const postsCollection = db.collection("communityPosts");
+
+    const post = await postsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!post) {
+      return res.status(404).json({
+        success: false,
+        message: "Post not found",
+      });
+    }
+
+    const userId = String(req.user.id);
+
+    const alreadyReacted = (post.likes || []).some(
+      (like) => String(like.userId) === userId
+    );
+
+    const update = alreadyReacted
+      ? {
+          $pull: {
+            likes: { userId },
+          },
+        }
+      : {
+          $addToSet: {
+            likes: {
+              userId,
+              name: req.user.name,
+              role: req.user.role,
+              createdAt: new Date(),
+            },
+          },
+        };
+
+    await postsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      update
+    );
+
+    const updatedPost = await postsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    res.json({
+      success: true,
+      message: alreadyReacted ? "Reaction removed" : "Post liked",
+      liked: !alreadyReacted,
+      likes: updatedPost.likes || [],
+    });
+  })
+);
+
+// Add Comment to Post
+app.post(
+  "/api/community/posts/:id/comments",
+  requireRole("customer", "technician", "admin"),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const text = String(req.body.text || "").trim();
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid post ID",
+      });
+    }
+
+    if (!text) {
+      return res.status(400).json({
+        success: false,
+        message: "Comment cannot be empty",
+      });
+    }
+
+    const postsCollection = db.collection("communityPosts");
+
+    const comment = {
+      _id: new ObjectId(),
+      userId: req.user.id,
+      name: req.user.name,
+      role: req.user.role,
+      image: req.user.image || "",
+      text,
+      createdAt: new Date(),
+    };
+
+    const result = await postsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $push: { comments: comment } }
+    );
+
+    if (!result.matchedCount) {
+      return res.status(404).json({
+        success: false,
+        message: "Post not found",
+      });
+    }
+
+    res.status(201).json({
+      success: true,
+      message: "Comment added successfully",
+      comment: serialize(comment),
+    });
+  })
+);
+
+   
+
+
+// Delete community post
+app.delete(
+  "/api/community/posts/:id",
+  requireRole("customer", "technician", "admin"),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid post ID",
+      });
+    }
+
+    const postsCollection = db.collection("communityPosts");
+
+    const post = await postsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!post) {
+      return res.status(404).json({
+        success: false,
+        message: "Post not found",
+      });
+    }
+
+    const isOwner =
+      String(post.userId) === String(req.user.id);
+
+    const isAdmin = req.user.role === "admin";
+
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to delete this post",
+      });
+    }
+
+    await postsCollection.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    res.json({
+      success: true,
+      message: "Post deleted successfully",
+    });
+  })
+);
+
+
+
+
+// -------------------- CONTACT MESSAGES --------------------
+
+// Submit a message from the public contact form.
+app.post(
+  "/api/contact",
+  asyncHandler(async (req, res) => {
+    const name = String(req.body?.name || "").trim();
+    const email = String(req.body?.email || "").trim();
+    const subject = String(req.body?.subject || "").trim();
+    const message = String(req.body?.message || "").trim();
+
+    const errors = {};
+
+    if (name.length < 2 || name.length > 80) {
+      errors.name = "Name must be between 2 and 80 characters.";
+    }
+
+    if (!isValidEmail(email) || email.length > 120) {
+      errors.email = "Please enter a valid email address.";
+    }
+
+    if (subject.length < 3 || subject.length > 120) {
+      errors.subject = "Subject must be between 3 and 120 characters.";
+    }
+
+    if (message.length < 10 || message.length > 2000) {
+      errors.message = "Message must be between 10 and 2000 characters.";
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: Object.values(errors)[0],
+        errors,
+      });
+    }
+
+    const contactMessage = {
+      name,
+      email,
+      subject,
+      message,
+      status: "new",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await contactMessages.insertOne(contactMessage);
+
+    res.status(201).json({
+      success: true,
+      message:
+        "Thanks for reaching out! Our team will get back to you soon.",
+      contactMessage: normalizeContactMessage({
+        ...contactMessage,
+        _id: result.insertedId,
+      }),
+    });
+  })
+);
+
+// List every contact message for the admin dashboard.
+app.get(
+  "/api/contact",
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const result = await contactMessages
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({
+      success: true,
+      messages: result.map(normalizeContactMessage),
+    });
+  })
+);
+
+// Delete a contact message (admin only).
+app.delete(
+  "/api/contact/:id",
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const objectId = toId(req.params.id);
+
+    if (!objectId) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid message ID",
+      });
+    }
+
+    const result = await contactMessages.deleteOne({
+      _id: objectId,
+    });
+
+    if (!result.deletedCount) {
+      return res.status(404).json({
+        success: false,
+        message: "Contact message not found",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "Contact message deleted successfully",
     });
   })
 );
